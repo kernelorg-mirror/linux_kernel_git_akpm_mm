@@ -93,19 +93,25 @@ static struct kernfs_iattrs *kernfs_iattrs_noalloc(struct kernfs_node *kn)
 	return __kernfs_iattrs(kn, false);
 }
 
-int __kernfs_setattr(struct kernfs_node *kn, const struct iattr *iattr)
+static void kernfs_set_mode_owner(struct kernfs_node *kn,
+				  struct kernfs_iattrs *attrs,
+				  const struct iattr *iattr)
 {
-	struct kernfs_iattrs *attrs;
 	unsigned int ia_valid = iattr->ia_valid;
-
-	attrs = kernfs_iattrs(kn);
-	if (!attrs)
-		return -ENOMEM;
 
 	if (ia_valid & ATTR_UID)
 		attrs->ia_uid = iattr->ia_uid;
 	if (ia_valid & ATTR_GID)
 		attrs->ia_gid = iattr->ia_gid;
+	if (ia_valid & ATTR_MODE)
+		kn->mode = iattr->ia_mode;
+}
+
+static void kernfs_set_times(struct kernfs_iattrs *attrs,
+			     const struct iattr *iattr)
+{
+	unsigned int ia_valid = iattr->ia_valid;
+
 	if (ia_valid & (ATTR_ATIME | ATTR_MTIME | ATTR_CTIME)) {
 		write_seqlock(&attrs->ia_time_lock);
 		if (ia_valid & ATTR_ATIME)
@@ -116,8 +122,52 @@ int __kernfs_setattr(struct kernfs_node *kn, const struct iattr *iattr)
 			attrs->ia_ctime = iattr->ia_ctime;
 		write_sequnlock(&attrs->ia_time_lock);
 	}
-	if (ia_valid & ATTR_MODE)
-		kn->mode = iattr->ia_mode;
+}
+
+/* For a node which is not visible yet.  Nobody can be reading it. */
+int __kernfs_setattr(struct kernfs_node *kn, const struct iattr *iattr)
+{
+	struct kernfs_iattrs *attrs;
+
+	attrs = kernfs_iattrs(kn);
+	if (!attrs)
+		return -ENOMEM;
+
+	kernfs_set_mode_owner(kn, attrs, iattr);
+	kernfs_set_times(attrs, iattr);
+	return 0;
+}
+
+/*
+ * For a visible node.  This is the only place where the mode and owner of
+ * one change.  They change inside a write section of root->iattr_seq, so
+ * that kernfs_read_mode_owner() sees all three as they were before the
+ * change or as they are after it.  kernfs_iattr_rwsem serializes the
+ * writers.
+ *
+ * Preemption is off in the write section so that a reader, which may be in
+ * RCU walk, never has long to wait.  That is why the iattrs are allocated
+ * before it and the times, which take a lock, are set after it.
+ */
+static int kernfs_setattr_locked(struct kernfs_node *kn,
+				 const struct iattr *iattr)
+{
+	struct kernfs_root *root = kernfs_root(kn);
+	struct kernfs_iattrs *attrs;
+
+	lockdep_assert_held_write(&root->kernfs_iattr_rwsem);
+
+	attrs = kernfs_iattrs(kn);
+	if (!attrs)
+		return -ENOMEM;
+
+	preempt_disable();
+	write_seqcount_begin(&root->iattr_seq);
+	kernfs_set_mode_owner(kn, attrs, iattr);
+	write_seqcount_end(&root->iattr_seq);
+	preempt_enable();
+
+	kernfs_set_times(attrs, iattr);
 	return 0;
 }
 
@@ -134,7 +184,7 @@ int kernfs_setattr(struct kernfs_node *kn, const struct iattr *iattr)
 	struct kernfs_root *root = kernfs_root(kn);
 
 	down_write(&root->kernfs_iattr_rwsem);
-	ret = __kernfs_setattr(kn, iattr);
+	ret = kernfs_setattr_locked(kn, iattr);
 	up_write(&root->kernfs_iattr_rwsem);
 	return ret;
 }
@@ -156,7 +206,7 @@ int kernfs_iop_setattr(const struct mnt_idmap *idmap, struct dentry *dentry,
 	if (error)
 		goto out;
 
-	error = __kernfs_setattr(kn, iattr);
+	error = kernfs_setattr_locked(kn, iattr);
 	if (error)
 		goto out;
 
@@ -187,8 +237,9 @@ static inline void set_default_inode_attr(struct inode *inode, umode_t mode)
 static inline void set_inode_attr(struct inode *inode,
 				  struct kernfs_iattrs *attrs)
 {
-	inode->i_uid = attrs->ia_uid;
-	inode->i_gid = attrs->ia_gid;
+	/* WRITE_ONCE(): see kernfs_refresh_inode() */
+	WRITE_ONCE(inode->i_uid, attrs->ia_uid);
+	WRITE_ONCE(inode->i_gid, attrs->ia_gid);
 }
 
 /**
@@ -230,11 +281,26 @@ static bool kernfs_dir_nlink(struct kernfs_node *kn, unsigned int *nlink)
 	return true;
 }
 
+/*
+ * Bring the inode's copies of the mode and owner up to date.  Other parts
+ * of the VFS read them.  kernfs_iop_permission() does not: it decides from
+ * the node.
+ */
 static void kernfs_refresh_inode(struct kernfs_node *kn, struct inode *inode)
 {
 	struct kernfs_iattrs *attrs;
 
-	inode->i_mode = kn->mode;
+	/*
+	 * Callers hold kernfs_iattr_rwsem for reading, so two of them can
+	 * store the same values to one inode at once, and
+	 * kernfs_inode_current() reads these fields with no lock.  Hence
+	 * WRITE_ONCE().
+	 *
+	 * kernfs_init_inode() does not hold the rwsem.  If a setattr races
+	 * with it the new inode starts out stale, and is refreshed at its
+	 * first ->permission() or ->getattr().
+	 */
+	WRITE_ONCE(inode->i_mode, kn->mode);
 	attrs = kernfs_iattrs_noalloc(kn);
 	if (attrs)
 		/*
@@ -242,6 +308,56 @@ static void kernfs_refresh_inode(struct kernfs_node *kn, struct inode *inode)
 		 * persistent copy in kernfs_node.
 		 */
 		set_inode_attr(inode, attrs);
+}
+
+/*
+ * Read the mode and owner of @kn as they were at one moment: never some
+ * from before a chmod() or chown() and the rest from after it.
+ *
+ * This takes no lock and does not sleep, so it can be used in RCU walk.
+ * @kn, its iattrs and @root are all freed by RCU.
+ */
+static void kernfs_read_mode_owner(struct kernfs_root *root,
+				   struct kernfs_node *kn, umode_t *mode,
+				   kuid_t *uid, kgid_t *gid)
+{
+	struct kernfs_iattrs *attrs;
+	unsigned int seq;
+
+	/*
+	 * Whatever is read while kernfs_set_mode_owner() is storing is thrown
+	 * away by the retry, but KCSAN has still reported these reads.  Hence
+	 * data_race().
+	 */
+	do {
+		seq = read_seqcount_begin(&root->iattr_seq);
+		*mode = data_race(kn->mode);
+		/* A node without iattrs is owned by root. */
+		*uid = GLOBAL_ROOT_UID;
+		*gid = GLOBAL_ROOT_GID;
+		attrs = READ_ONCE(kn->iattr);
+		if (attrs) {
+			*uid = data_race(attrs->ia_uid);
+			*gid = data_race(attrs->ia_gid);
+		}
+	} while (read_seqcount_retry(&root->iattr_seq, seq));
+}
+
+/*
+ * Are the inode's copies of the mode and owner the ones passed in?
+ *
+ * The inode is read with no lock, while kernfs_refresh_inode() or
+ * setattr_copy() may be storing to it, hence data_race().  A wrong answer
+ * is harmless: a false "no" costs one trip through the slowpath, and a
+ * false "yes" leaves the refresh to the next caller.  The caller does not
+ * use the inode's copies for its own result.
+ */
+static bool kernfs_inode_current(struct inode *inode, umode_t mode,
+				 kuid_t uid, kgid_t gid)
+{
+	return data_race(READ_ONCE(inode->i_mode)) == mode &&
+	       data_race(READ_ONCE(inode->i_uid.val)) == __kuid_val(uid) &&
+	       data_race(READ_ONCE(inode->i_gid.val)) == __kgid_val(gid);
 }
 
 int kernfs_iop_getattr(const struct mnt_idmap *idmap,
@@ -359,25 +475,129 @@ void kernfs_evict_inode(struct inode *inode)
 	kernfs_put(kn);
 }
 
+/* capable_wrt_inode_uidgid() for an owner which is not read from an inode */
+static bool kernfs_capable_wrt_owner(vfsuid_t vfsuid, vfsgid_t vfsgid, int cap)
+{
+	struct user_namespace *ns = current_user_ns();
+
+	return ns_capable(ns, cap) && vfsuid_has_mapping(ns, vfsuid) &&
+	       vfsgid_has_mapping(ns, vfsgid);
+}
+
+/*
+ * kernfs_mode_permission - check access rights against a mode and an owner
+ * @fs_userns:	user namespace of the filesystem, sb->s_user_ns
+ * @mode:	file type and permission bits
+ * @uid:	owner
+ * @gid:	owning group
+ * @mask:	right to check for, as for generic_permission()
+ *
+ * This is generic_permission() for a mode and an owner which are passed by
+ * value instead of being read from an inode.  It makes the same checks, in
+ * the same order, as generic_permission() makes for an inode which has no
+ * POSIX ACL on a mount which is not idmapped.  kernfs has neither.  Keep
+ * it the same as generic_permission().
+ *
+ * Nothing here blocks, so it can be used in RCU walk.
+ *
+ * Return: 0 if access is allowed, -EACCES if not.
+ */
+static int kernfs_mode_permission(struct user_namespace *fs_userns,
+				  umode_t mode, kuid_t uid, kgid_t gid,
+				  int mask)
+{
+	unsigned int bits = mode;
+	int want = mask & 7;
+	vfsuid_t vfsuid;
+	vfsgid_t vfsgid;
+
+	/*
+	 * The mode bits, as in acl_permission_check().  Most checks end at
+	 * this first test, so don't map the owner until it has failed.
+	 */
+	if (!(want * 0111 & ~bits))
+		return 0;
+
+	vfsuid = make_vfsuid(&nop_mnt_idmap, fs_userns, uid);
+	vfsgid = make_vfsgid(&nop_mnt_idmap, fs_userns, gid);
+	if (vfsuid_eq_kuid(vfsuid, current_fsuid()))
+		bits >>= 6;
+	else if ((want & (bits ^ (bits >> 3))) && vfsgid_in_group_p(vfsgid))
+		bits >>= 3;
+
+	if (!(want & ~bits))
+		return 0;
+
+	/* The mode bits refused.  Capabilities, as in generic_permission(). */
+	if (S_ISDIR(mode)) {
+		/* DACs are overridable for directories */
+		if (!(mask & MAY_WRITE))
+			if (kernfs_capable_wrt_owner(vfsuid, vfsgid,
+						     CAP_DAC_READ_SEARCH))
+				return 0;
+		if (kernfs_capable_wrt_owner(vfsuid, vfsgid, CAP_DAC_OVERRIDE))
+			return 0;
+		return -EACCES;
+	}
+
+	/*
+	 * Searching includes executable on directories, else just read.
+	 */
+	mask &= MAY_READ | MAY_WRITE | MAY_EXEC;
+	if (mask == MAY_READ)
+		if (kernfs_capable_wrt_owner(vfsuid, vfsgid,
+					     CAP_DAC_READ_SEARCH))
+			return 0;
+	/*
+	 * Read/write DACs are always overridable.
+	 * Executable DACs are overridable when there is
+	 * at least one exec bit set.
+	 */
+	if (!(mask & MAY_EXEC) || (mode & S_IXUGO))
+		if (kernfs_capable_wrt_owner(vfsuid, vfsgid, CAP_DAC_OVERRIDE))
+			return 0;
+
+	return -EACCES;
+}
+
+/*
+ * The mode and owner are read from the node, as a set, and the decision is
+ * made from those values.  No kernfs lock is taken and this works in RCU
+ * walk.
+ *
+ * The inode's copies are not used for the decision, but the rest of the
+ * VFS reads them, so they are still brought up to date here if they are
+ * stale.  That needs kernfs_iattr_rwsem, so leave RCU walk for it.  They
+ * are only stale after a setattr which was not made through this inode.
+ */
 int kernfs_iop_permission(const struct mnt_idmap *idmap,
 			  struct inode *inode, int mask)
 {
-	struct kernfs_node *kn;
-	struct kernfs_root *root;
-	int ret;
+	struct kernfs_node *kn = inode->i_private;
+	struct kernfs_root *root = kernfs_root(kn);
+	umode_t mode;
+	kuid_t uid;
+	kgid_t gid;
 
-	if (mask & MAY_NOT_BLOCK)
-		return -ECHILD;
+	/*
+	 * kernfs has no POSIX ACLs and kernfs_mode_permission() does not
+	 * look for any.  If kernfs grows them, they must be checked here.
+	 */
+	WARN_ON_ONCE(IS_POSIXACL(inode));
 
-	kn = inode->i_private;
-	root = kernfs_root(kn);
+	kernfs_read_mode_owner(root, kn, &mode, &uid, &gid);
 
-	down_read(&root->kernfs_iattr_rwsem);
-	kernfs_refresh_inode(kn, inode);
-	ret = generic_permission(&nop_mnt_idmap, inode, mask);
-	up_read(&root->kernfs_iattr_rwsem);
+	if (unlikely(!kernfs_inode_current(inode, mode, uid, gid))) {
+		if (mask & MAY_NOT_BLOCK)
+			return -ECHILD;
 
-	return ret;
+		down_read(&root->kernfs_iattr_rwsem);
+		kernfs_refresh_inode(kn, inode);
+		up_read(&root->kernfs_iattr_rwsem);
+	}
+
+	return kernfs_mode_permission(inode->i_sb->s_user_ns, mode, uid, gid,
+				      mask);
 }
 
 int kernfs_xattr_get(struct kernfs_node *kn, const char *name,

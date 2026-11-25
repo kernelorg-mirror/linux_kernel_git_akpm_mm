@@ -445,10 +445,11 @@ void kernfs_kill_sb(struct super_block *sb)
 
 	/*
 	 * Mark the superblock dead so sget_fc() can't find it,
-	 * before freeing kernfs_super_info.
+	 * before freeing kernfs_super_info.  An RCU walk which is still
+	 * inside this superblock can be reading info->ns.
 	 */
 	kill_anon_super(sb);
-	kfree(info);
+	kfree_rcu(info, rcu);
 }
 
 static void __init kernfs_mutex_init(void)

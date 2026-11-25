@@ -571,6 +571,10 @@ void kernfs_get(struct kernfs_node *kn)
 }
 EXPORT_SYMBOL_GPL(kernfs_get);
 
+/*
+ * kernfs_iop_permission() reads the node and its iattrs in RCU walk.  Both
+ * must be freed here, after a grace period, and not before.
+ */
 static void kernfs_free_rcu(struct rcu_head *rcu)
 {
 	struct kernfs_node *kn = container_of(rcu, struct kernfs_node, rcu);
@@ -633,6 +637,7 @@ void kernfs_put(struct kernfs_node *kn)
 		/* just released the root kn, free @root too */
 		idr_destroy(&root->ino_idr);
 		simple_xattr_cache_cleanup(&root->xa_cache);
+		/* kernfs_iop_permission() reads @root in RCU walk */
 		kfree_rcu(root, rcu);
 	}
 }
@@ -1037,6 +1042,7 @@ struct kernfs_root *kernfs_create_root(struct kernfs_syscall_ops *scops,
 	spin_lock_init(&root->kernfs_idr_lock);
 	init_rwsem(&root->kernfs_rwsem);
 	init_rwsem(&root->kernfs_iattr_rwsem);
+	seqcount_init(&root->iattr_seq);
 	init_rwsem(&root->kernfs_supers_rwsem);
 	INIT_LIST_HEAD(&root->supers);
 	rwlock_init(&root->kernfs_rename_lock);
@@ -1181,14 +1187,22 @@ static int kernfs_dop_revalidate(struct inode *dir, const struct qstr *name,
 				 struct dentry *dentry, unsigned int flags)
 {
 	struct kernfs_node *parent = dir->i_private;
+	struct inode *inode;
 	struct kernfs_node *kn;
 	const char *kn_name;
 
-	if (flags & LOOKUP_RCU)
-		return -ECHILD;
+	guard(rcu)();
+
+	/*
+	 * This can be called in RCU walk: nothing below sleeps or takes a
+	 * lock.  The dentry can then lose its inode at any time, so read
+	 * ->d_inode once.  The caller rechecks ->d_seq and will not use a
+	 * dentry which was killed under us.
+	 */
+	inode = d_inode_rcu(dentry);
 
 	/* Negative hashed dentry? */
-	if (d_really_is_negative(dentry)) {
+	if (!inode) {
 		/*
 		 * If the kernfs parent node has changed discard and proceed to
 		 * ->lookup.
@@ -1202,9 +1216,7 @@ static int kernfs_dop_revalidate(struct inode *dir, const struct qstr *name,
 		return !kernfs_dir_changed(parent, dentry);
 	}
 
-	kn = kernfs_dentry_node(dentry);
-
-	guard(rcu)();
+	kn = inode->i_private;
 
 	/* The kernfs node has been deactivated */
 	if (!__kernfs_active(kn))

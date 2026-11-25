@@ -58,6 +58,16 @@ struct kernfs_root {
 	struct rcu_head		rcu;
 
 	struct simple_xattr_cache xa_cache;
+
+	/*
+	 * Guards the mode and owner of every node, so that they can be read
+	 * as a set without kernfs_iattr_rwsem.  Written under that rwsem, by
+	 * setattr only.
+	 *
+	 * Every path walk reads this and the locks above are written all the
+	 * time, so it has a cacheline to itself.  Keep it last.
+	 */
+	seqcount_t		iattr_seq ____cacheline_aligned_in_smp;
 };
 
 /* +1 to avoid triggering overflow warning when negating it */
@@ -104,6 +114,9 @@ struct kernfs_super_info {
 
 	/* anchored at kernfs_root->supers, protected by kernfs_rwsem */
 	struct list_head	node;
+
+	/* kernfs_dop_revalidate() reads ->ns in RCU walk */
+	struct rcu_head		rcu;
 };
 #define kernfs_info(SB) ((struct kernfs_super_info *)(SB->s_fs_info))
 
