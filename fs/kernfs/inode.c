@@ -32,11 +32,16 @@ static void kernfs_iattrs_get_times(struct kernfs_iattrs *attrs,
 {
 	unsigned int seq;
 
+	/*
+	 * A copy taken while a writer was storing is thrown away by the
+	 * retry, but KCSAN has still reported one of these reads.  Hence
+	 * data_race().
+	 */
 	do {
 		seq = read_seqbegin(&attrs->ia_time_lock);
-		*atime = attrs->ia_atime;
-		*mtime = attrs->ia_mtime;
-		*ctime = attrs->ia_ctime;
+		*atime = data_race(attrs->ia_atime);
+		*mtime = data_race(attrs->ia_mtime);
+		*ctime = data_race(attrs->ia_ctime);
 	} while (read_seqretry(&attrs->ia_time_lock, seq));
 }
 
@@ -369,10 +374,28 @@ int kernfs_iop_getattr(const struct mnt_idmap *idmap,
 	struct kernfs_root *root = kernfs_root(kn);
 	struct kernfs_iattrs *attrs;
 	unsigned int nlink;
+	umode_t mode;
+	kuid_t uid;
+	kgid_t gid;
 
-	down_read(&root->kernfs_iattr_rwsem);
-	kernfs_refresh_inode(kn, inode);
+	kernfs_read_mode_owner(root, kn, &mode, &uid, &gid);
+
+	/* As in kernfs_iop_permission(): keep the inode's copies current. */
+	if (unlikely(!kernfs_inode_current(inode, mode, uid, gid))) {
+		down_read(&root->kernfs_iattr_rwsem);
+		kernfs_refresh_inode(kn, inode);
+		up_read(&root->kernfs_iattr_rwsem);
+	}
+
 	generic_fillattr(&nop_mnt_idmap, request_mask, inode, stat);
+
+	/*
+	 * Report the mode and owner which were read from the node as a set.
+	 * The inode's can be part way through a chown().
+	 */
+	stat->mode = mode;
+	stat->uid = uid;
+	stat->gid = gid;
 
 	/*
 	 * The inode's times and link count are not kept up to date.
@@ -384,7 +407,6 @@ int kernfs_iop_getattr(const struct mnt_idmap *idmap,
 					&stat->ctime);
 	if (kernfs_dir_nlink(kn, &nlink))
 		stat->nlink = nlink;
-	up_read(&root->kernfs_iattr_rwsem);
 
 	return 0;
 }
