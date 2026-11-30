@@ -2725,6 +2725,9 @@ int notify_change(const struct mnt_idmap *, struct dentry *,
 		  struct iattr *, struct delegated_inode *);
 int inode_permission(const struct mnt_idmap *, struct inode *, int);
 int generic_permission(const struct mnt_idmap *, struct inode *, int);
+int generic_mode_permission(const struct mnt_idmap *idmap,
+			    struct user_namespace *fs_userns, umode_t mode,
+			    kuid_t uid, kgid_t gid, int mask);
 static inline int file_permission(struct file *file, int mask)
 {
 	return inode_permission(file_mnt_idmap(file),

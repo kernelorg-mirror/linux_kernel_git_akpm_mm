@@ -497,91 +497,6 @@ void kernfs_evict_inode(struct inode *inode)
 	kernfs_put(kn);
 }
 
-/* capable_wrt_inode_uidgid() for an owner which is not read from an inode */
-static bool kernfs_capable_wrt_owner(vfsuid_t vfsuid, vfsgid_t vfsgid, int cap)
-{
-	struct user_namespace *ns = current_user_ns();
-
-	return ns_capable(ns, cap) && vfsuid_has_mapping(ns, vfsuid) &&
-	       vfsgid_has_mapping(ns, vfsgid);
-}
-
-/*
- * kernfs_mode_permission - check access rights against a mode and an owner
- * @fs_userns:	user namespace of the filesystem, sb->s_user_ns
- * @mode:	file type and permission bits
- * @uid:	owner
- * @gid:	owning group
- * @mask:	right to check for, as for generic_permission()
- *
- * This is generic_permission() for a mode and an owner which are passed by
- * value instead of being read from an inode.  It makes the same checks, in
- * the same order, as generic_permission() makes for an inode which has no
- * POSIX ACL on a mount which is not idmapped.  kernfs has neither.  Keep
- * it the same as generic_permission().
- *
- * Nothing here blocks, so it can be used in RCU walk.
- *
- * Return: 0 if access is allowed, -EACCES if not.
- */
-static int kernfs_mode_permission(struct user_namespace *fs_userns,
-				  umode_t mode, kuid_t uid, kgid_t gid,
-				  int mask)
-{
-	unsigned int bits = mode;
-	int want = mask & 7;
-	vfsuid_t vfsuid;
-	vfsgid_t vfsgid;
-
-	/*
-	 * The mode bits, as in acl_permission_check().  Most checks end at
-	 * this first test, so don't map the owner until it has failed.
-	 */
-	if (!(want * 0111 & ~bits))
-		return 0;
-
-	vfsuid = make_vfsuid(&nop_mnt_idmap, fs_userns, uid);
-	vfsgid = make_vfsgid(&nop_mnt_idmap, fs_userns, gid);
-	if (vfsuid_eq_kuid(vfsuid, current_fsuid()))
-		bits >>= 6;
-	else if ((want & (bits ^ (bits >> 3))) && vfsgid_in_group_p(vfsgid))
-		bits >>= 3;
-
-	if (!(want & ~bits))
-		return 0;
-
-	/* The mode bits refused.  Capabilities, as in generic_permission(). */
-	if (S_ISDIR(mode)) {
-		/* DACs are overridable for directories */
-		if (!(mask & MAY_WRITE))
-			if (kernfs_capable_wrt_owner(vfsuid, vfsgid,
-						     CAP_DAC_READ_SEARCH))
-				return 0;
-		if (kernfs_capable_wrt_owner(vfsuid, vfsgid, CAP_DAC_OVERRIDE))
-			return 0;
-		return -EACCES;
-	}
-
-	/*
-	 * Searching includes executable on directories, else just read.
-	 */
-	mask &= MAY_READ | MAY_WRITE | MAY_EXEC;
-	if (mask == MAY_READ)
-		if (kernfs_capable_wrt_owner(vfsuid, vfsgid,
-					     CAP_DAC_READ_SEARCH))
-			return 0;
-	/*
-	 * Read/write DACs are always overridable.
-	 * Executable DACs are overridable when there is
-	 * at least one exec bit set.
-	 */
-	if (!(mask & MAY_EXEC) || (mode & S_IXUGO))
-		if (kernfs_capable_wrt_owner(vfsuid, vfsgid, CAP_DAC_OVERRIDE))
-			return 0;
-
-	return -EACCES;
-}
-
 /*
  * The mode and owner are read from the node, as a set, and the decision is
  * made from those values.  No kernfs lock is taken and this works in RCU
@@ -602,7 +517,7 @@ int kernfs_iop_permission(const struct mnt_idmap *idmap,
 	kgid_t gid;
 
 	/*
-	 * kernfs has no POSIX ACLs and kernfs_mode_permission() does not
+	 * kernfs has no POSIX ACLs and generic_mode_permission() does not
 	 * look for any.  If kernfs grows them, they must be checked here.
 	 */
 	WARN_ON_ONCE(IS_POSIXACL(inode));
@@ -618,8 +533,8 @@ int kernfs_iop_permission(const struct mnt_idmap *idmap,
 		up_read(&root->kernfs_iattr_rwsem);
 	}
 
-	return kernfs_mode_permission(inode->i_sb->s_user_ns, mode, uid, gid,
-				      mask);
+	return generic_mode_permission(idmap, inode->i_sb->s_user_ns, mode,
+				       uid, gid, mask);
 }
 
 int kernfs_xattr_get(struct kernfs_node *kn, const char *name,
