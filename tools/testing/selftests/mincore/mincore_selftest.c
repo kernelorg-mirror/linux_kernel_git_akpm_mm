@@ -12,6 +12,8 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/resource.h>
 #include <string.h>
 #include <fcntl.h>
 
@@ -356,6 +358,119 @@ TEST(check_tmpfs_mmap)
 	munmap(addr, FILE_SIZE);
 	close(fd);
 	free(vec);
+}
+
+/* Don't swap out a huge page which is bigger than this */
+#define TMPFS_HUGE_MAX (32 * MB)
+
+/* Returns the number which follows @key in a file of "key value" lines */
+static unsigned long read_value(const char *path, const char *key)
+{
+	unsigned long val = 0;
+	char line[128];
+	FILE *f;
+
+	f = fopen(path, "r");
+	if (!f)
+		return 0;
+	while (fgets(line, sizeof(line), f)) {
+		if (strncmp(line, key, strlen(key)))
+			continue;
+		val = strtoul(line + strlen(key), NULL, 10);
+		break;
+	}
+	fclose(f);
+	return val;
+}
+
+static long major_faults(void)
+{
+	struct rusage ru;
+
+	getrusage(RUSAGE_SELF, &ru);
+	return ru.ru_majflt;
+}
+
+static unsigned long nr_resident(char *addr, unsigned long size,
+				 unsigned char *vec)
+{
+	unsigned long i, nr = 0;
+
+	if (mincore(addr, size, vec))
+		return -1UL;
+	for (i = 0; i < size / sysconf(_SC_PAGESIZE); i++)
+		nr += vec[i] & 1;
+	return nr;
+}
+
+/*
+ * A large tmpfs folio which was swapped out has one swap entry in the page
+ * cache for all of its pages.  mincore() must still look at each page's own
+ * swap slot: a page which it reports resident must not need a read from
+ * the swap device.
+ */
+TEST(check_tmpfs_huge_swapped)
+{
+	unsigned long page_size = sysconf(_SC_PAGESIZE);
+	unsigned char vec[TMPFS_HUGE_MAX / 4096];
+	char dir[] = "/tmp/mincore-XXXXXX";
+	unsigned long size, swpout, i;
+	long faults, nr_major = 0;
+	char *addr;
+	int fd;
+
+	size = read_value("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size",
+			  "");
+	if (!size || size > TMPFS_HUGE_MAX)
+		SKIP(return, "no PMD-sized huge pages, or they are too big");
+	if (read_value("/proc/meminfo", "SwapFree:") < size / 1024)
+		SKIP(return, "not enough free swap");
+
+	/* One PMD-sized folio of a tmpfs which is mounted with huge=always */
+	if (!mkdtemp(dir) || mount("tmpfs", dir, "tmpfs", 0, "huge=always")) {
+		rmdir(dir);
+		SKIP(return, "can't mount a tmpfs with huge=always");
+	}
+	fd = open(dir, O_TMPFILE | O_RDWR, 0600);
+	umount2(dir, MNT_DETACH);
+	rmdir(dir);
+	ASSERT_LE(0, fd);
+	ASSERT_EQ(0, ftruncate(fd, size));
+	addr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	ASSERT_NE(MAP_FAILED, addr);
+	close(fd);
+	memset(addr, 1, size);
+
+	/* MADV_PAGEOUT only starts the write: wait up to one second */
+	swpout = read_value("/proc/vmstat", "thp_swpout ");
+	madvise(addr, size, MADV_PAGEOUT);
+	for (i = 0; i < 100 && nr_resident(addr, size, vec); i++) {
+		usleep(10000);
+		madvise(addr, size, MADV_PAGEOUT);
+	}
+	if (i == 100)
+		SKIP(return, "the folio stays in memory: is swap on zram?");
+	if (read_value("/proc/vmstat", "thp_swpout ") == swpout)
+		SKIP(return, "no PMD-sized folio was written to swap");
+
+	/* Get some of it back into the swap cache: wait up to one second */
+	madvise(addr, size, MADV_WILLNEED);
+	for (i = 0; i < 100 && !nr_resident(addr, size, vec); i++)
+		usleep(10000);
+	if (i == 100)
+		SKIP(return, "MADV_WILLNEED did not bring any page back");
+
+	for (i = 0; i < size / page_size; i++) {
+		faults = major_faults();
+		*(volatile char *)(addr + i * page_size);
+		if ((vec[i] & 1) && major_faults() != faults)
+			nr_major++;
+	}
+	EXPECT_EQ(0, nr_major) {
+		TH_LOG("%ld pages were reported resident and then took a major fault",
+		       nr_major);
+	}
+	munmap(addr, size);
 }
 
 TEST_HARNESS_MAIN
