@@ -248,15 +248,18 @@ static void shmem_swapin_range(struct vm_area_struct *vma,
 		unsigned long start, unsigned long end,
 		struct address_space *mapping)
 {
-	XA_STATE(xas, &mapping->i_pages, linear_page_index(vma, start));
+	pgoff_t start_index = linear_page_index(vma, start);
+	XA_STATE(xas, &mapping->i_pages, start_index);
 	pgoff_t end_index = linear_page_index(vma, end) - 1;
 	struct folio *folio;
 	struct swap_io_ctx ctx = {};
 
 	rcu_read_lock();
 	xas_for_each(&xas, folio, end_index) {
+		pgoff_t first, last, index;
 		unsigned long addr;
 		swp_entry_t entry;
+		int order;
 
 		if (!xa_is_value(folio))
 			continue;
@@ -265,18 +268,32 @@ static void shmem_swapin_range(struct vm_area_struct *vma,
 		if (!softleaf_is_swap(entry))
 			continue;
 
-		addr = vma->vm_start +
-			((xas.xa_index - vma_start_pgoff(vma)) << PAGE_SHIFT);
-		xas_pause(&xas);
+		/*
+		 * A large entry holds the swap slot of its first page, and
+		 * the range may start or end in the middle of it.
+		 */
+		order = xas_get_order(&xas);
+		first = round_down(xas.xa_index, 1UL << order);
+		last = min(first + (1UL << order) - 1, end_index);
+		index = max(first, start_index);
+
+		xas_set(&xas, last + 1);
 		rcu_read_unlock();
 
-		folio = read_swap_cache_async(&ctx, entry,
-				readahead_gfp_mask(mapping), vma, addr);
-		if (folio) {
-			folio_put(folio);
-		} else {
-			/* Reclaim queues its swap writes in our plug */
-			blk_flush_plug(current->plug, false);
+		for (; index <= last; index++) {
+			swp_entry_t swap = swp_entry(swp_type(entry),
+					swp_offset(entry) + index - first);
+
+			addr = vma->vm_start +
+				((index - vma_start_pgoff(vma)) << PAGE_SHIFT);
+			folio = read_swap_cache_async(&ctx, swap,
+					readahead_gfp_mask(mapping), vma, addr);
+			if (folio) {
+				folio_put(folio);
+			} else {
+				/* Reclaim queues its swap writes in our plug */
+				blk_flush_plug(current->plug, false);
+			}
 		}
 
 		rcu_read_lock();
