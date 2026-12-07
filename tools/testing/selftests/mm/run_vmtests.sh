@@ -55,6 +55,8 @@ separated by spaces:
 	test memadvise(2) MADV_POPULATE_{READ,WRITE} options
 - madv_cold_pageout
 	test madvise(2) MADV_COLD and MADV_PAGEOUT
+- madv_willneed
+	test madvise(2) MADV_WILLNEED
 - memfd_secret
 	test memfd_secret(2)
 - process_mrelease
@@ -347,6 +349,9 @@ CATEGORY="madv_populate" run_test ./madv_populate
 
 # MADV_COLD and MADV_PAGEOUT tests
 CATEGORY="madv_cold_pageout" run_test ./madv_cold_pageout
+
+# MADV_WILLNEED tests
+CATEGORY="madv_willneed" run_test ./madv_willneed
 
 # PROCESS_MADV test
 CATEGORY="process_madv" run_test ./process_madv
