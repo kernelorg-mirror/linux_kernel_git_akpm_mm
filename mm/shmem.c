@@ -1246,15 +1246,22 @@ static softleaf_t __shmem_softleaf_entry(struct address_space *mapping,
 	XA_STATE(xas, &mapping->i_pages, index);
 	void *entry;
 
+	rcu_read_lock();
+repeat:
 	*order = 0;
-
-	xas_lock_irq(&xas);
+	xas_reset(&xas);
 	entry = xas_load(&xas);
+	if (xas_retry(&xas, entry))
+		goto repeat;
 	if (xa_is_value(entry)) {
-		softleaf = radix_to_swp_entry(entry);
 		*order = xas_get_order(&xas);
+		/* The entry can be replaced under us: look at it again */
+		smp_rmb();
+		if (xas_reload(&xas) != entry)
+			goto repeat;
+		softleaf = radix_to_swp_entry(entry);
 	}
-	xas_unlock_irq(&xas);
+	rcu_read_unlock();
 
 	return softleaf;
 }
