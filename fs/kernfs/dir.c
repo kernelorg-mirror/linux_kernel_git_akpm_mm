@@ -348,12 +348,14 @@ static unsigned int kernfs_name_hash(const char *name,
 static int kernfs_name_compare(unsigned int hash, const char *name,
 			       const struct ns_common *ns, const struct kernfs_node *kn)
 {
+	/* readers without kernfs_rwsem can race with a rename */
+	unsigned int kn_hash = READ_ONCE(kn->hash);
 	u64 ns_id = kernfs_ns_id(ns);
-	u64 kn_ns_id = kernfs_ns_id(kn->ns);
+	u64 kn_ns_id = kernfs_ns_id(READ_ONCE(kn->ns));
 
-	if (hash < kn->hash)
+	if (hash < kn_hash)
 		return -1;
-	if (hash > kn->hash)
+	if (hash > kn_hash)
 		return 1;
 	if (ns_id < kn_ns_id)
 		return -1;
@@ -387,6 +389,8 @@ static int kernfs_link_sibling(struct kernfs_node *kn)
 	struct kernfs_node *kn_parent;
 	struct rb_node **node;
 
+	lockdep_assert_held_write(&kernfs_root(kn)->kernfs_rwsem);
+
 	kn_parent = kernfs_parent(kn);
 	node = &kn_parent->dir.children.rb_node;
 
@@ -406,15 +410,15 @@ static int kernfs_link_sibling(struct kernfs_node *kn)
 	}
 
 	/* add new node and rebalance the tree */
-	rb_link_node(&kn->rb, parent, node);
+	kernfs_dir_write_begin(kn_parent);
+	rb_link_node_rcu(&kn->rb, parent, node);
 	rb_insert_color(&kn->rb, &kn_parent->dir.children);
 
 	/* successfully added, account subdir number */
-	down_write(&kernfs_root(kn)->kernfs_iattr_rwsem);
 	if (kernfs_type(kn) == KERNFS_DIR)
-		kn_parent->dir.subdirs++;
+		WRITE_ONCE(kn_parent->dir.subdirs, kn_parent->dir.subdirs + 1);
 	kernfs_inc_rev(kn_parent);
-	up_write(&kernfs_root(kn)->kernfs_iattr_rwsem);
+	kernfs_dir_write_end(kn_parent);
 
 	return 0;
 }
@@ -436,18 +440,20 @@ static bool kernfs_unlink_sibling(struct kernfs_node *kn)
 {
 	struct kernfs_node *kn_parent;
 
+	lockdep_assert_held_write(&kernfs_root(kn)->kernfs_rwsem);
+
 	if (RB_EMPTY_NODE(&kn->rb))
 		return false;
 
 	kn_parent = kernfs_parent(kn);
-	down_write(&kernfs_root(kn)->kernfs_iattr_rwsem);
+	kernfs_dir_write_begin(kn_parent);
 	if (kernfs_type(kn) == KERNFS_DIR)
-		kn_parent->dir.subdirs--;
+		WRITE_ONCE(kn_parent->dir.subdirs, kn_parent->dir.subdirs - 1);
 	kernfs_inc_rev(kn_parent);
-	up_write(&kernfs_root(kn)->kernfs_iattr_rwsem);
 
 	rb_erase(&kn->rb, &kn_parent->dir.children);
 	RB_CLEAR_NODE(&kn->rb);
+	kernfs_dir_write_end(kn_parent);
 	return true;
 }
 
@@ -565,6 +571,10 @@ void kernfs_get(struct kernfs_node *kn)
 }
 EXPORT_SYMBOL_GPL(kernfs_get);
 
+/*
+ * kernfs_iop_permission() reads the node and its iattrs in RCU walk.  Both
+ * must be freed here, after a grace period, and not before.
+ */
 static void kernfs_free_rcu(struct rcu_head *rcu)
 {
 	struct kernfs_node *kn = container_of(rcu, struct kernfs_node, rcu);
@@ -627,6 +637,7 @@ void kernfs_put(struct kernfs_node *kn)
 		/* just released the root kn, free @root too */
 		idr_destroy(&root->ino_idr);
 		simple_xattr_cache_cleanup(&root->xa_cache);
+		/* kernfs_iop_permission() reads @root in RCU walk */
 		kfree_rcu(root, rcu);
 	}
 }
@@ -825,7 +836,6 @@ err_unlock:
 int kernfs_add_one(struct kernfs_node *kn)
 {
 	struct kernfs_root *root = kernfs_root(kn);
-	struct kernfs_iattrs *ps_iattr;
 	struct kernfs_node *parent;
 	bool has_ns;
 	int ret;
@@ -853,16 +863,7 @@ int kernfs_add_one(struct kernfs_node *kn)
 	if (ret)
 		goto out_unlock;
 
-	/* Update timestamps on the parent */
-	down_write(&root->kernfs_iattr_rwsem);
-
-	ps_iattr = parent->iattr;
-	if (ps_iattr) {
-		ktime_get_real_ts64(&ps_iattr->ia_ctime);
-		ps_iattr->ia_mtime = ps_iattr->ia_ctime;
-	}
-
-	up_write(&root->kernfs_iattr_rwsem);
+	kernfs_dir_update_times(parent);
 
 	/*
 	 * Activate the new node unless CREATE_DEACTIVATED is requested.
@@ -1041,6 +1042,7 @@ struct kernfs_root *kernfs_create_root(struct kernfs_syscall_ops *scops,
 	spin_lock_init(&root->kernfs_idr_lock);
 	init_rwsem(&root->kernfs_rwsem);
 	init_rwsem(&root->kernfs_iattr_rwsem);
+	seqcount_init(&root->iattr_seq);
 	init_rwsem(&root->kernfs_supers_rwsem);
 	INIT_LIST_HEAD(&root->supers);
 	rwlock_init(&root->kernfs_rename_lock);
@@ -1066,7 +1068,7 @@ struct kernfs_root *kernfs_create_root(struct kernfs_syscall_ops *scops,
 	}
 
 	kn->priv = priv;
-	kn->dir.root = root;
+	kernfs_init_dir(kn, root);
 
 	root->syscall_ops = scops;
 	root->flags = flags;
@@ -1135,7 +1137,7 @@ struct kernfs_node *kernfs_create_dir_ns(struct kernfs_node *parent,
 	if (!kn)
 		return ERR_PTR(-ENOMEM);
 
-	kn->dir.root = parent->dir.root;
+	kernfs_init_dir(kn, parent->dir.root);
 	kn->ns = ns;
 	kn->priv = priv;
 
@@ -1168,7 +1170,7 @@ struct kernfs_node *kernfs_create_empty_dir(struct kernfs_node *parent,
 		return ERR_PTR(-ENOMEM);
 
 	kn->flags |= KERNFS_EMPTY_DIR;
-	kn->dir.root = parent->dir.root;
+	kernfs_init_dir(kn, parent->dir.root);
 	kn->ns = NULL;
 	kn->priv = NULL;
 
@@ -1185,14 +1187,22 @@ static int kernfs_dop_revalidate(struct inode *dir, const struct qstr *name,
 				 struct dentry *dentry, unsigned int flags)
 {
 	struct kernfs_node *parent = dir->i_private;
+	struct inode *inode;
 	struct kernfs_node *kn;
 	const char *kn_name;
 
-	if (flags & LOOKUP_RCU)
-		return -ECHILD;
+	guard(rcu)();
+
+	/*
+	 * This can be called in RCU walk: nothing below sleeps or takes a
+	 * lock.  The dentry can then lose its inode at any time, so read
+	 * ->d_inode once.  The caller rechecks ->d_seq and will not use a
+	 * dentry which was killed under us.
+	 */
+	inode = d_inode_rcu(dentry);
 
 	/* Negative hashed dentry? */
-	if (d_really_is_negative(dentry)) {
+	if (!inode) {
 		/*
 		 * If the kernfs parent node has changed discard and proceed to
 		 * ->lookup.
@@ -1206,9 +1216,7 @@ static int kernfs_dop_revalidate(struct inode *dir, const struct qstr *name,
 		return !kernfs_dir_changed(parent, dentry);
 	}
 
-	kn = kernfs_dentry_node(dentry);
-
-	guard(rcu)();
+	kn = inode->i_private;
 
 	/* The kernfs node has been deactivated */
 	if (!__kernfs_active(kn))
@@ -1553,15 +1561,17 @@ static void __kernfs_remove(struct kernfs_node *kn)
 
 	pr_debug("kernfs %s: removing\n", kernfs_rcu_name(kn));
 
-	/* prevent new usage by marking all nodes removing and deactivating */
-	down_write(&kernfs_root(kn)->kernfs_iattr_rwsem);
+	/*
+	 * Prevent new usage by marking all nodes removing and deactivating.
+	 * KERNFS_REMOVING is only set here, under kernfs_rwsem.
+	 * kernfs_dir_nlink() reads it without that lock.
+	 */
 	pos = NULL;
 	while ((pos = kernfs_next_descendant_post(pos, kn))) {
-		pos->flags |= KERNFS_REMOVING;
+		WRITE_ONCE(pos->flags, pos->flags | KERNFS_REMOVING);
 		if (kernfs_active(pos))
 			atomic_add(KN_DEACTIVATED_BIAS, &pos->active);
 	}
-	up_write(&kernfs_root(kn)->kernfs_iattr_rwsem);
 
 	/* deactivate and unlink the subtree node-by-node */
 	do {
@@ -1582,20 +1592,10 @@ static void __kernfs_remove(struct kernfs_node *kn)
 		 * to decide who's responsible for cleanups.
 		 */
 		if (!parent || kernfs_unlink_sibling(pos)) {
-			struct kernfs_iattrs *ps_iattr =
-				parent ? parent->iattr : NULL;
-
-			down_write(&kernfs_root(kn)->kernfs_iattr_rwsem);
-
 			kernfs_clear_inode_nlink(pos);
 
-			/* update timestamps on the parent */
-			if (ps_iattr) {
-				ktime_get_real_ts64(&ps_iattr->ia_ctime);
-				ps_iattr->ia_mtime = ps_iattr->ia_ctime;
-			}
-
-			up_write(&kernfs_root(kn)->kernfs_iattr_rwsem);
+			if (parent)
+				kernfs_dir_update_times(parent);
 			kernfs_put(pos);
 		}
 
@@ -1898,7 +1898,7 @@ int kernfs_rename_ns(struct kernfs_node *kn, struct kernfs_node *new_parent,
 	if (reparent)
 		kernfs_put(old_parent);
 
-	kn->hash = kernfs_name_hash(new_name ?: old_name, kn->ns);
+	WRITE_ONCE(kn->hash, kernfs_name_hash(new_name ?: old_name, kn->ns));
 	kernfs_link_sibling(kn);
 
 	if (new_name && !is_kernel_rodata((unsigned long)old_name))
@@ -1920,140 +1920,254 @@ static int kernfs_dir_fop_release(struct inode *inode, struct file *filp)
 }
 
 /*
- * Find where a listing left off.  @resumed says whether @pos is still that
- * entry; if not, the search falls back to @hash, keyed by @name if given.
+ * The walks below run under RCU, without kernfs_rwsem.  They only go down
+ * the tree, which is safe during a change but may then miss an entry, so
+ * the caller retries if @parent->dir.seq changed.
  */
-static struct kernfs_node *kernfs_dir_pos(const struct ns_common *ns,
-	struct kernfs_node *parent, loff_t hash, struct kernfs_node *pos,
-	const char *name, bool *resumed)
+
+/* the child of @parent with the key (@hash, @ns, @name) */
+static struct kernfs_node *kernfs_dir_find_key(struct kernfs_node *parent,
+					       unsigned int hash,
+					       const struct ns_common *ns,
+					       const char *name)
 {
-	if (resumed)
-		*resumed = false;
-	if (pos) {
-		/*
-		 * A rename keeps the hash if the new name hashes the same, so
-		 * check @name too.  Otherwise the caller would step over the
-		 * entry now sitting where @pos used to be.
-		 */
-		int valid = kernfs_active(pos) &&
-			rcu_access_pointer(pos->__parent) == parent &&
-			hash == pos->hash &&
-			(!name || !strcmp(name, kernfs_rcu_name(pos)));
-		kernfs_put(pos);
-		if (!valid)
-			pos = NULL;
-		else if (resumed)
-			*resumed = true;
+	struct rb_node *node = rcu_dereference_raw(parent->dir.children.rb_node);
+
+	while (node) {
+		struct kernfs_node *kn = rb_to_kn(node);
+		int result = kernfs_name_compare(hash, name, ns, kn);
+
+		if (result < 0)
+			node = rcu_dereference_raw(node->rb_left);
+		else if (result > 0)
+			node = rcu_dereference_raw(node->rb_right);
+		else
+			return kn;
 	}
-	if (!pos && (hash > 1) && (hash < INT_MAX)) {
-		struct rb_node *node = parent->dir.children.rb_node;
+	return NULL;
+}
 
-		/*
-		 * Keep a node only on the way left, so the search ends on the
-		 * first entry after the key.  An empty @name sorts before all
-		 * entries sharing the hash, so it lands on the first of them.
-		 */
-		while (node) {
-			struct kernfs_node *kn = rb_to_kn(node);
+/*
+ * The first child of @parent whose key is greater than (@hash, @ns, @name).
+ * An empty @name sorts before every name with the same hash and namespace.
+ */
+static struct kernfs_node *kernfs_dir_entry_after(struct kernfs_node *parent,
+						  unsigned int hash,
+						  const struct ns_common *ns,
+						  const char *name)
+{
+	struct rb_node *node = rcu_dereference_raw(parent->dir.children.rb_node);
+	struct kernfs_node *pos = NULL;
 
-			if (kernfs_name_compare(hash, name ?: "", ns, kn) < 0) {
-				pos = kn;
-				node = node->rb_left;
-			} else {
-				node = node->rb_right;
-			}
+	/* keep a node only on the way left, so the walk ends on the first one */
+	while (node) {
+		struct kernfs_node *kn = rb_to_kn(node);
+
+		if (kernfs_name_compare(hash, name, ns, kn) < 0) {
+			pos = kn;
+			node = rcu_dereference_raw(node->rb_left);
+		} else {
+			node = rcu_dereference_raw(node->rb_right);
 		}
 	}
-	/* Skip over entries which are dying/dead or in the wrong namespace */
-	while (pos && (!kernfs_active(pos) ||
-		       kernfs_ns_id(pos->ns) != kernfs_ns_id(ns))) {
-		struct rb_node *node = rb_next(&pos->rb);
-		if (!node)
-			pos = NULL;
-		else
-			pos = rb_to_kn(node);
-	}
 	return pos;
 }
 
-static struct kernfs_node *kernfs_dir_next_pos(const struct ns_common *ns,
-	struct kernfs_node *parent, loff_t hash, struct kernfs_node *pos,
-	const char *name)
+/* rb_next() with READ_ONCE(): the tree can change under an RCU reader */
+static struct kernfs_node *kernfs_dir_next_rcu(struct kernfs_node *kn)
 {
-	bool resumed;
+	struct rb_node *node = &kn->rb, *next, *n = READ_ONCE(node->rb_right);
 
-	pos = kernfs_dir_pos(ns, parent, hash, pos, name, &resumed);
-	/* Step over @pos only if it survived; @name finds the spot if not. */
-	if (pos && resumed) {
-		do {
-			struct rb_node *node = rb_next(&pos->rb);
-			if (!node)
-				pos = NULL;
-			else
-				pos = rb_to_kn(node);
-		} while (pos && (!kernfs_active(pos) ||
-			kernfs_ns_id(pos->ns) != kernfs_ns_id(ns)));
+	if (n) {
+		while ((next = READ_ONCE(n->rb_left)))
+			n = next;
+		return rb_to_kn(n);
+	}
+	while ((n = (void *)(READ_ONCE(node->__rb_parent_color) & ~3)) &&
+	       node == READ_ONCE(n->rb_right))
+		node = n;
+	return rb_entry_safe(n, struct kernfs_node, rb);
+}
+
+/*
+ * Like kernfs_dir_entry_after(), but skip the children that a listing in
+ * namespace @ns does not show: dying or dead ones, and other namespaces'.
+ * Gives up early if the tree changed since @seq; the caller retries then.
+ * With @prev, which must still be linked, step from it instead of searching.
+ */
+static struct kernfs_node *kernfs_dir_visible_after(struct kernfs_node *parent,
+						    const struct ns_common *ns,
+						    unsigned int hash,
+						    const char *name,
+						    unsigned int seq,
+						    struct kernfs_node *prev)
+{
+	struct kernfs_node *pos = prev ?:
+		kernfs_dir_entry_after(parent, hash, ns, name);
+
+	while (pos && (pos == prev || !__kernfs_active(pos) ||
+		       kernfs_ns_id(READ_ONCE(pos->ns)) != kernfs_ns_id(ns))) {
+		/* a step is good only if dir.seq did not change under it */
+		pos = kernfs_dir_next_rcu(pos);
+		if (read_seqcount_retry(&parent->dir.seq, seq))
+			return NULL;
 	}
 	return pos;
 }
+
+/*
+ * Whether @cursor, pinned when the previous call stopped, is still the entry
+ * to list at position @hash: active, in namespace @ns, and still a child of
+ * @parent under the key it has now.  Finding it under that key also shows
+ * that the key was read consistently: a rename changes the key only while
+ * the node is out of the tree, and putting it back changes @parent->dir.seq.
+ * The namespace is compared first, so that only @ns is dereferenced: a
+ * renamed cursor's namespace may be gone.
+ */
+static bool kernfs_dir_cursor_valid(struct kernfs_node *parent,
+				    struct kernfs_node *cursor,
+				    const struct ns_common *ns, loff_t hash)
+{
+	unsigned int cursor_hash = READ_ONCE(cursor->hash);
+
+	return __kernfs_active(cursor) && cursor_hash == hash &&
+	       READ_ONCE(cursor->ns) == ns &&
+	       kernfs_dir_find_key(parent, cursor_hash, ns,
+				   kernfs_rcu_name(cursor)) == cursor;
+}
+
+/*
+ * Lockless attempts at a step before kernfs_fop_readdir() takes kernfs_rwsem
+ * to stop the directory from changing.
+ */
+#define KERNFS_READDIR_TRIES	3
 
 static int kernfs_fop_readdir(struct file *file, struct dir_context *ctx)
 {
+	char *buf1 __free(kfree) = NULL;
+	char *buf2 __free(kfree) = NULL;
 	struct dentry *dentry = file->f_path.dentry;
 	struct kernfs_node *parent = kernfs_dentry_node(dentry);
-	struct kernfs_node *pos = file->private_data;
-	char *name __free(kfree) = NULL;
-	struct kernfs_root *root;
+	struct kernfs_node *cursor = file->private_data;
+	struct kernfs_node *prev = NULL;
 	const struct ns_common *ns = NULL;
+	unsigned int key_hash = 0, prev_seq = 0;
+	char *name, *key = NULL;
 
 	if (!dir_emit_dots(file, ctx))
 		return 0;
 
 	/*
-	 * One buffer for the call, holding the name of the entry the listing
-	 * is on.  PATH_MAX: kernfs bounds no single name.
+	 * Two buffers: the name of the entry found, and the name of the entry
+	 * before it, which is where the search resumes.  PATH_MAX: kernfs
+	 * bounds no single name.
 	 */
-	name = kmalloc(PATH_MAX, GFP_KERNEL);
-	if (!name)
+	buf1 = kmalloc(PATH_MAX, GFP_KERNEL);
+	buf2 = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!buf1 || !buf2)
 		return -ENOMEM;
+	name = buf1;
 
-	root = kernfs_root(parent);
-	down_read(&root->kernfs_rwsem);
-
-	if (kernfs_ns_enabled(parent))
+	/*
+	 * KERNFS_NS is set before @parent has children and never cleared.  The
+	 * other bits in the word can change under us, as in
+	 * kernfs_dop_revalidate().
+	 */
+	if (data_race(kernfs_ns_enabled(parent)))
 		ns = kernfs_info(dentry->d_sb)->ns;
 
-	for (pos = kernfs_dir_pos(ns, parent, ctx->pos, pos, NULL, NULL);
-	     pos;
-	     pos = kernfs_dir_next_pos(ns, parent, ctx->pos, pos, name)) {
-		unsigned int type = fs_umode_to_dtype(pos->mode);
-		ino_t ino = kernfs_ino(pos);
-		int len;
+	/* the cursor's reference belongs to this call now */
+	file->private_data = NULL;
+
+	while (ctx->pos < INT_MAX) {
+		unsigned int pos_hash = 0, type = 0, seq;
+		struct kernfs_node *pos, *from;
+		ino_t ino = 0;
+		bool pinned;
+		int len = 0, tries;
 
 		/*
-		 * The copy is also the resume key, so a truncated name would
-		 * resume here again.  getname() caps a path, so only an
-		 * in-kernel caller can get here; end the listing instead.
+		 * Find the entry and copy everything that is listed or resumed
+		 * from in one read section, so that a rename in between cannot
+		 * make the listing skip or repeat entries.  If the directory
+		 * keeps changing, stop it with kernfs_rwsem, so that the listing
+		 * makes progress.
 		 */
-		len = strscpy(name, kernfs_rcu_name(pos), PATH_MAX);
-		if (WARN_ON_ONCE(len < 0))
+		rcu_read_lock();
+		for (tries = 0; ; tries++) {
+			if (tries == KERNFS_READDIR_TRIES) {
+				rcu_read_unlock();
+				down_read(&parent->dir.root->kernfs_rwsem);
+				rcu_read_lock();
+			}
+			seq = read_seqcount_begin(&parent->dir.seq);
+			from = seq == prev_seq ? prev : NULL;
+			if (cursor &&
+			    kernfs_dir_cursor_valid(parent, cursor, ns, ctx->pos))
+				pos = cursor;
+			else if (key)
+				pos = kernfs_dir_visible_after(parent, ns, key_hash,
+							       key, seq, from);
+			else
+				pos = kernfs_dir_visible_after(parent, ns, ctx->pos,
+							       "", seq, NULL);
+			if (pos) {
+				len = strscpy(name, kernfs_rcu_name(pos), PATH_MAX);
+				ino = kernfs_ino(pos);
+				type = fs_umode_to_dtype(READ_ONCE(pos->mode));
+				pos_hash = READ_ONCE(pos->hash);
+			}
+			if (!read_seqcount_retry(&parent->dir.seq, seq))
+				break;
+		}
+
+		/* a node whose count is zero is unlinked and being freed */
+		pinned = pos && (pos == cursor || atomic_inc_not_zero(&pos->count));
+		rcu_read_unlock();
+		if (tries >= KERNFS_READDIR_TRIES)
+			up_read(&parent->dir.root->kernfs_rwsem);
+
+		/* the cursor's reference is now @pos's, or no longer needed */
+		if (cursor && pos != cursor)
+			kernfs_put(cursor);
+		cursor = NULL;
+		kernfs_put(prev);
+		prev = NULL;
+		if (!pos)
 			break;
 
-		ctx->pos = pos->hash;
-		file->private_data = pos;
-		kernfs_get(pos);
-
 		/*
-		 * dir_emit() can fault, so run it unlocked.  @pos is pinned
-		 * above and kernfs_dir_pos() rechecks it on the way back.
+		 * The name is also where the next search resumes, so a truncated
+		 * one would resume here again.  getname() caps a path, so only an
+		 * in-kernel caller can get here; end the listing instead.
 		 */
-		up_read(&root->kernfs_rwsem);
-		if (!dir_emit(ctx, name, len, ino, type))
+		if (WARN_ON_ONCE(len < 0)) {
+			if (pinned)
+				kernfs_put(pos);
+			break;
+		}
+
+		/* resume after @pos, whose name is in @name */
+		key = name;
+		key_hash = pos_hash;
+		name = name == buf1 ? buf2 : buf1;
+
+		/* @pos was removed meanwhile: go on after it */
+		if (!pinned)
+			continue;
+
+		/* dir_emit() can fault, so run it unlocked; @pos is pinned */
+		ctx->pos = pos_hash;
+		file->private_data = pos;
+		if (!dir_emit(ctx, key, len, ino, type))
 			return 0;
-		down_read(&root->kernfs_rwsem);
+		file->private_data = NULL;
+		prev = pos;
+		prev_seq = seq;
 	}
-	up_read(&root->kernfs_rwsem);
-	file->private_data = NULL;
+	/* the loop did not run if the position was already past the end */
+	kernfs_put(prev);
+	kernfs_put(cursor);
 	ctx->pos = INT_MAX;
 	return 0;
 }

@@ -17,6 +17,7 @@
 #include <linux/xattr.h>
 
 #include <linux/kernfs.h>
+#include <linux/seqlock.h>
 #include <linux/fs_context.h>
 
 struct kernfs_iattrs {
@@ -25,6 +26,7 @@ struct kernfs_iattrs {
 	struct timespec64	ia_atime;
 	struct timespec64	ia_mtime;
 	struct timespec64	ia_ctime;
+	seqlock_t		ia_time_lock;	/* protects the times above */
 
 	struct list_head	xattrs;
 	struct simple_xattr_limits xattr_limits;
@@ -56,6 +58,16 @@ struct kernfs_root {
 	struct rcu_head		rcu;
 
 	struct simple_xattr_cache xa_cache;
+
+	/*
+	 * Guards the mode and owner of every node, so that they can be read
+	 * as a set without kernfs_iattr_rwsem.  Written under that rwsem, by
+	 * setattr only.
+	 *
+	 * Every path walk reads this and the locks above are written all the
+	 * time, so it has a cacheline to itself.  Keep it last.
+	 */
+	seqcount_t		iattr_seq ____cacheline_aligned_in_smp;
 };
 
 /* +1 to avoid triggering overflow warning when negating it */
@@ -102,6 +114,9 @@ struct kernfs_super_info {
 
 	/* anchored at kernfs_root->supers, protected by kernfs_rwsem */
 	struct list_head	node;
+
+	/* kernfs_dop_revalidate() reads ->ns in RCU walk */
+	struct rcu_head		rcu;
 };
 #define kernfs_info(SB) ((struct kernfs_super_info *)(SB->s_fs_info))
 
@@ -169,6 +184,32 @@ static inline bool kernfs_dir_changed(struct kernfs_node *parent,
 	return READ_ONCE(parent->dir.rev) != READ_ONCE(dentry->d_time);
 }
 
+static inline void kernfs_init_dir(struct kernfs_node *kn,
+				   struct kernfs_root *root)
+{
+	kn->dir.root = root;
+	seqcount_init(&kn->dir.seq);
+}
+
+/*
+ * Bracket a change to @dir's children, so that readers walking them without
+ * kernfs_rwsem retry.  kernfs_rwsem serializes the writers.  The section
+ * must not be preempted, or those readers would spin until the writer runs
+ * again.
+ */
+static inline void kernfs_dir_write_begin(struct kernfs_node *dir)
+{
+	lockdep_assert_held_write(&dir->dir.root->kernfs_rwsem);
+	preempt_disable();
+	write_seqcount_begin(&dir->dir.seq);
+}
+
+static inline void kernfs_dir_write_end(struct kernfs_node *dir)
+{
+	write_seqcount_end(&dir->dir.seq);
+	preempt_enable();
+}
+
 extern const struct super_operations kernfs_sops;
 extern struct kmem_cache *kernfs_node_cache, *kernfs_iattrs_cache;
 
@@ -186,6 +227,7 @@ int kernfs_iop_getattr(const struct mnt_idmap *idmap,
 		       u32 request_mask, unsigned int query_flags);
 ssize_t kernfs_iop_listxattr(struct dentry *dentry, char *buf, size_t size);
 int __kernfs_setattr(struct kernfs_node *kn, const struct iattr *iattr);
+void kernfs_dir_update_times(struct kernfs_node *kn);
 
 /*
  * dir.c

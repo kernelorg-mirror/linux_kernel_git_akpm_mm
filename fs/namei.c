@@ -496,6 +496,107 @@ static int acl_permission_check(const struct mnt_idmap *idmap,
 	return (mask & ~mode) ? -EACCES : 0;
 }
 
+/* capable_wrt_inode_uidgid() for an owner which is not read from an inode */
+static bool capable_wrt_vfsuidgid(vfsuid_t vfsuid, vfsgid_t vfsgid, int cap)
+{
+	struct user_namespace *ns = current_user_ns();
+
+	return ns_capable(ns, cap) && vfsuid_has_mapping(ns, vfsuid) &&
+	       vfsgid_has_mapping(ns, vfsgid);
+}
+
+/*
+ * The mode bits, and the ACL if there is one, have refused @mask.  May the
+ * caller's capabilities override them?  @vfsuid and @vfsgid are the owner
+ * of the object, @mode its type and permission bits.
+ */
+static int dac_override_permission(vfsuid_t vfsuid, vfsgid_t vfsgid,
+				   umode_t mode, int mask)
+{
+	if (S_ISDIR(mode)) {
+		/* DACs are overridable for directories */
+		if (!(mask & MAY_WRITE))
+			if (capable_wrt_vfsuidgid(vfsuid, vfsgid,
+						  CAP_DAC_READ_SEARCH))
+				return 0;
+		if (capable_wrt_vfsuidgid(vfsuid, vfsgid, CAP_DAC_OVERRIDE))
+			return 0;
+		return -EACCES;
+	}
+
+	/*
+	 * Searching includes executable on directories, else just read.
+	 */
+	mask &= MAY_READ | MAY_WRITE | MAY_EXEC;
+	if (mask == MAY_READ)
+		if (capable_wrt_vfsuidgid(vfsuid, vfsgid,
+					  CAP_DAC_READ_SEARCH))
+			return 0;
+	/*
+	 * Read/write DACs are always overridable.
+	 * Executable DACs are overridable when there is
+	 * at least one exec bit set.
+	 */
+	if (!(mask & MAY_EXEC) || (mode & S_IXUGO))
+		if (capable_wrt_vfsuidgid(vfsuid, vfsgid, CAP_DAC_OVERRIDE))
+			return 0;
+
+	return -EACCES;
+}
+
+/**
+ * generic_mode_permission - check access rights against a mode and an owner
+ * @idmap:	idmap of the mount the object was found from
+ * @fs_userns:	user namespace of the filesystem, sb->s_user_ns
+ * @mode:	file type and permission bits
+ * @uid:	owner
+ * @gid:	owning group
+ * @mask:	right to check for, as for generic_permission()
+ *
+ * This is generic_permission() for a mode and an owner which are passed by
+ * value instead of being read from an inode.  It is for a filesystem which
+ * keeps the authoritative copies somewhere else and reads them with its own
+ * protection, as kernfs does: from its node, under a seqcount, in RCU walk.
+ *
+ * It makes the same checks, in the same order, as generic_permission()
+ * makes for an inode which has no POSIX ACL.  It does not look for an ACL,
+ * so it is not for a filesystem which has them.  The capability checks are
+ * shared with generic_permission().  Keep the test of the mode bits the
+ * same as acl_permission_check()'s.
+ *
+ * Nothing here blocks, so it can be used in RCU walk.
+ *
+ * Return: 0 if access is allowed, -EACCES if not.
+ */
+int generic_mode_permission(const struct mnt_idmap *idmap,
+			    struct user_namespace *fs_userns, umode_t mode,
+			    kuid_t uid, kgid_t gid, int mask)
+{
+	unsigned int bits = mode;
+	int want = mask & 7;
+	vfsuid_t vfsuid;
+	vfsgid_t vfsgid;
+
+	/*
+	 * The mode bits, as in acl_permission_check().  Most checks end at
+	 * this first test, so don't map the owner until it has failed.
+	 */
+	if (!(want * 0111 & ~bits))
+		return 0;
+
+	vfsuid = make_vfsuid(idmap, fs_userns, uid);
+	vfsgid = make_vfsgid(idmap, fs_userns, gid);
+	if (vfsuid_eq_kuid(vfsuid, current_fsuid()))
+		bits >>= 6;
+	else if ((want & (bits ^ (bits >> 3))) && vfsgid_in_group_p(vfsgid))
+		bits >>= 3;
+
+	if (!(want & ~bits))
+		return 0;
+
+	return dac_override_permission(vfsuid, vfsgid, mode, mask);
+}
+
 /**
  * generic_permission -  check for access rights on a Posix-like filesystem
  * @idmap:	idmap of the mount the inode was found from
@@ -530,37 +631,9 @@ int generic_permission(const struct mnt_idmap *idmap, struct inode *inode,
 	if (ret != -EACCES)
 		return ret;
 
-	if (S_ISDIR(inode->i_mode)) {
-		/* DACs are overridable for directories */
-		if (!(mask & MAY_WRITE))
-			if (capable_wrt_inode_uidgid(idmap, inode,
-						     CAP_DAC_READ_SEARCH))
-				return 0;
-		if (capable_wrt_inode_uidgid(idmap, inode,
-					     CAP_DAC_OVERRIDE))
-			return 0;
-		return -EACCES;
-	}
-
-	/*
-	 * Searching includes executable on directories, else just read.
-	 */
-	mask &= MAY_READ | MAY_WRITE | MAY_EXEC;
-	if (mask == MAY_READ)
-		if (capable_wrt_inode_uidgid(idmap, inode,
-					     CAP_DAC_READ_SEARCH))
-			return 0;
-	/*
-	 * Read/write DACs are always overridable.
-	 * Executable DACs are overridable when there is
-	 * at least one exec bit set.
-	 */
-	if (!(mask & MAY_EXEC) || (inode->i_mode & S_IXUGO))
-		if (capable_wrt_inode_uidgid(idmap, inode,
-					     CAP_DAC_OVERRIDE))
-			return 0;
-
-	return -EACCES;
+	return dac_override_permission(i_uid_into_vfsuid(idmap, inode),
+				       i_gid_into_vfsgid(idmap, inode),
+				       inode->i_mode, mask);
 }
 EXPORT_SYMBOL(generic_permission);
 
