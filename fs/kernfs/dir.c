@@ -1961,26 +1961,44 @@ static struct kernfs_node *kernfs_dir_entry_after(struct kernfs_node *parent,
 	return pos;
 }
 
+/* rb_next() with READ_ONCE(): the tree can change under an RCU reader */
+static struct kernfs_node *kernfs_dir_next_rcu(struct kernfs_node *kn)
+{
+	struct rb_node *node = &kn->rb, *next, *n = READ_ONCE(node->rb_right);
+
+	if (n) {
+		while ((next = READ_ONCE(n->rb_left)))
+			n = next;
+		return rb_to_kn(n);
+	}
+	while ((n = (void *)(READ_ONCE(node->__rb_parent_color) & ~3)) &&
+	       node == READ_ONCE(n->rb_right))
+		node = n;
+	return rb_entry_safe(n, struct kernfs_node, rb);
+}
+
 /*
  * Like kernfs_dir_entry_after(), but skip the children that a listing in
  * namespace @ns does not show: dying or dead ones, and other namespaces'.
  * Gives up early if the tree changed since @seq; the caller retries then.
+ * With @prev, which must still be linked, step from it instead of searching.
  */
 static struct kernfs_node *kernfs_dir_visible_after(struct kernfs_node *parent,
 						    const struct ns_common *ns,
 						    unsigned int hash,
 						    const char *name,
-						    unsigned int seq)
+						    unsigned int seq,
+						    struct kernfs_node *prev)
 {
-	struct kernfs_node *pos = kernfs_dir_entry_after(parent, hash, ns, name);
+	struct kernfs_node *pos = prev ?:
+		kernfs_dir_entry_after(parent, hash, ns, name);
 
-	while (pos && (!__kernfs_active(pos) ||
+	while (pos && (pos == prev || !__kernfs_active(pos) ||
 		       kernfs_ns_id(READ_ONCE(pos->ns)) != kernfs_ns_id(ns))) {
+		/* a step is good only if dir.seq did not change under it */
+		pos = kernfs_dir_next_rcu(pos);
 		if (read_seqcount_retry(&parent->dir.seq, seq))
 			return NULL;
-		pos = kernfs_dir_entry_after(parent, READ_ONCE(pos->hash),
-					     READ_ONCE(pos->ns),
-					     kernfs_rcu_name(pos));
 	}
 	return pos;
 }
@@ -2019,8 +2037,9 @@ static int kernfs_fop_readdir(struct file *file, struct dir_context *ctx)
 	struct dentry *dentry = file->f_path.dentry;
 	struct kernfs_node *parent = kernfs_dentry_node(dentry);
 	struct kernfs_node *cursor = file->private_data;
+	struct kernfs_node *prev = NULL;
 	const struct ns_common *ns = NULL;
-	unsigned int key_hash = 0;
+	unsigned int key_hash = 0, prev_seq = 0;
 	char *name, *key = NULL;
 
 	if (!dir_emit_dots(file, ctx))
@@ -2050,7 +2069,7 @@ static int kernfs_fop_readdir(struct file *file, struct dir_context *ctx)
 
 	while (ctx->pos < INT_MAX) {
 		unsigned int pos_hash = 0, type = 0, seq;
-		struct kernfs_node *pos;
+		struct kernfs_node *pos, *from;
 		ino_t ino = 0;
 		bool pinned;
 		int len = 0, tries;
@@ -2070,15 +2089,16 @@ static int kernfs_fop_readdir(struct file *file, struct dir_context *ctx)
 				rcu_read_lock();
 			}
 			seq = read_seqcount_begin(&parent->dir.seq);
+			from = seq == prev_seq ? prev : NULL;
 			if (cursor &&
 			    kernfs_dir_cursor_valid(parent, cursor, ns, ctx->pos))
 				pos = cursor;
 			else if (key)
 				pos = kernfs_dir_visible_after(parent, ns, key_hash,
-							       key, seq);
+							       key, seq, from);
 			else
 				pos = kernfs_dir_visible_after(parent, ns, ctx->pos,
-							       "", seq);
+							       "", seq, NULL);
 			if (pos) {
 				len = strscpy(name, kernfs_rcu_name(pos), PATH_MAX);
 				ino = kernfs_ino(pos);
@@ -2099,6 +2119,8 @@ static int kernfs_fop_readdir(struct file *file, struct dir_context *ctx)
 		if (cursor && pos != cursor)
 			kernfs_put(cursor);
 		cursor = NULL;
+		kernfs_put(prev);
+		prev = NULL;
 		if (!pos)
 			break;
 
@@ -2128,9 +2150,11 @@ static int kernfs_fop_readdir(struct file *file, struct dir_context *ctx)
 		if (!dir_emit(ctx, key, len, ino, type))
 			return 0;
 		file->private_data = NULL;
-		kernfs_put(pos);
+		prev = pos;
+		prev_seq = seq;
 	}
 	/* the loop did not run if the position was already past the end */
+	kernfs_put(prev);
 	kernfs_put(cursor);
 	ctx->pos = INT_MAX;
 	return 0;
