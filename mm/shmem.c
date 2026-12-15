@@ -1260,17 +1260,39 @@ static softleaf_t __shmem_softleaf_entry(struct address_space *mapping,
 {
 	softleaf_t softleaf = softleaf_mk_none();
 	XA_STATE(xas, &mapping->i_pages, index);
+	bool locked = false;
+	pgoff_t first;
 	void *entry;
 
+	rcu_read_lock();
+repeat:
 	*order = 0;
-
-	xas_lock_irq(&xas);
+	xas_reset(&xas);
 	entry = xas_load(&xas);
+	if (xas_retry(&xas, entry))
+		goto repeat;
 	if (xa_is_value(entry)) {
-		softleaf = radix_to_swp_entry(entry);
 		*order = xas_get_order(&xas);
+		smp_rmb();
+		/*
+		 * Until shmem_split_large_entry() has stored our value, the
+		 * piece below ours holds the same one: wait under the lock.
+		 */
+		first = round_down(index, 1 << *order);
+		if (!locked && first && xa_load(xas.xa, first - 1) == entry) {
+			xas_lock_irq(&xas);
+			locked = true;
+			goto repeat;
+		}
+		/* The entry can be replaced under us: look at it again */
+		smp_rmb();
+		if (xas_reload(&xas) != entry)
+			goto repeat;
+		softleaf = radix_to_swp_entry(entry);
 	}
-	xas_unlock_irq(&xas);
+	if (locked)
+		xas_unlock_irq(&xas);
+	rcu_read_unlock();
 
 	return softleaf;
 }
@@ -2538,21 +2560,27 @@ static int shmem_split_large_entry(struct inode *inode, pgoff_t index,
 		split_order = xas_try_split_min_order(cur_order);
 
 		while (cur_order > 0) {
-			pgoff_t aligned_index =
-				round_down(index, 1 << cur_order);
-			pgoff_t swap_offset = aligned_index - swap_index;
+			pgoff_t aligned_index;
+			pgoff_t swap_offset;
+			swp_entry_t piece;
+
+			aligned_index = round_down(index, 1 << cur_order);
+			swap_offset = aligned_index - swap_index;
+			piece = swp_entry(swp_type(swap),
+					  swp_offset(swap) + swap_offset);
 
 			xas_set_order(&xas, index, split_order);
-			xas_try_split(&xas, old, cur_order);
+			xas_try_split(&xas, swp_to_radix_entry(piece), cur_order);
 			if (xas_error(&xas))
 				goto unlock;
 
 			/*
 			 * Re-set the swap entry after splitting, and the swap
 			 * offset of the original large entry must be continuous.
+			 * Go from the top, for __shmem_softleaf_entry().
 			 */
-			for (i = 0; i < 1 << cur_order;
-			     i += (1 << split_order)) {
+			for (i = (1 << cur_order) - (1 << split_order); i >= 0;
+			     i -= (1 << split_order)) {
 				swp_entry_t tmp;
 
 				tmp = swp_entry(swp_type(swap),
